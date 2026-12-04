@@ -22,7 +22,7 @@ use crate::connect::Connector;
 use crate::error::ConnectError;
 
 type H2Sender = SendRequest<UploadBody>;
-const PACK_CONNECTIONS_THROUGH: usize = 32;
+pub(super) const DEFAULT_CROSSOVER: usize = 32;
 
 #[derive(Clone)]
 pub(super) struct Pool {
@@ -93,6 +93,7 @@ struct PoolInner {
     connector: Connector,
     settings: Settings,
     size: usize,
+    crossover: usize,
     idle_timeout: Option<Duration>,
     origins: Mutex<HashMap<Uri, Arc<Origin>>>,
 }
@@ -143,7 +144,7 @@ impl Drop for Flight {
     }
 }
 
-fn select_connection(loads: impl Iterator<Item = Load>) -> Option<usize> {
+fn select_connection(loads: impl Iterator<Item = Load>, crossover: usize) -> Option<usize> {
     let mut usable = 0;
     let mut busiest: Option<(usize, usize, Instant)> = None;
     let mut least_busy: Option<(usize, usize, Instant)> = None;
@@ -170,7 +171,7 @@ fn select_connection(loads: impl Iterator<Item = Load>) -> Option<usize> {
         }
     }
 
-    let selected = if usable <= PACK_CONNECTIONS_THROUGH {
+    let selected = if usable <= crossover {
         busiest
     } else {
         least_busy
@@ -183,6 +184,7 @@ impl Pool {
         connector: Connector,
         settings: Settings,
         size: usize,
+        crossover: usize,
         idle_timeout: Option<Duration>,
     ) -> Self {
         Self {
@@ -190,6 +192,7 @@ impl Pool {
                 connector,
                 settings,
                 size,
+                crossover,
                 idle_timeout,
                 origins: Mutex::new(HashMap::new()),
             }),
@@ -283,7 +286,7 @@ impl Pool {
                 }
 
                 let loads = state.connections.iter().map(|entry| *entry.load.lock().unwrap());
-                if let Some(index) = select_connection(loads) {
+                if let Some(index) = select_connection(loads, self.inner.crossover) {
                     let entry = &state.connections[index];
                     let mut load = entry.load.lock().unwrap();
                     // A SETTINGS update can reduce capacity during selection.
@@ -491,7 +494,7 @@ impl HttpBody for PoolBody {
 
 #[cfg(test)]
 mod tests {
-    use super::{select_connection, Instant, Load};
+    use super::{select_connection, Instant, Load, DEFAULT_CROSSOVER};
 
     #[test]
     fn selection_switches_at_33_usable_connections() {
@@ -500,19 +503,24 @@ mod tests {
             max_streams,
             idle_since: Instant::now(),
         };
-        let mut connections = vec![load(4, 4); 32];
+        let mut connections = vec![load(4, 4); DEFAULT_CROSSOVER];
         connections[4] = load(1, 4);
         connections[7] = load(3, 4);
 
         // Full connections count toward the crossover but cannot be selected.
-        assert_eq!(select_connection(connections.iter().copied()), Some(7));
+        assert_eq!(select_connection(connections.iter().copied(), DEFAULT_CROSSOVER), Some(7));
 
         // A connection that has not received SETTINGS or has zero capacity does
         // not count as usable.
         connections.push(load(0, 0));
-        assert_eq!(select_connection(connections.iter().copied()), Some(7));
+        assert_eq!(select_connection(connections.iter().copied(), DEFAULT_CROSSOVER), Some(7));
 
-        connections[32] = load(2, 4);
-        assert_eq!(select_connection(connections.iter().copied()), Some(4));
+        connections[DEFAULT_CROSSOVER] = load(2, 4);
+        assert_eq!(select_connection(connections.iter().copied(), DEFAULT_CROSSOVER), Some(4));
+        assert_eq!(select_connection(connections.iter().copied(), 0), Some(4));
+        assert_eq!(
+            select_connection(connections.iter().copied(), connections.len()),
+            Some(7)
+        );
     }
 }

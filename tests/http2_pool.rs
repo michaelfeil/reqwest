@@ -218,6 +218,45 @@ async fn small_pool_fills_the_busiest_connection_and_reuses_released_capacity() 
     .unwrap();
 }
 
+#[tokio::test]
+async fn configured_crossover_selects_the_least_busy_connection() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (url, mut events) = pool_server(3).await;
+        let client = Client::builder()
+            .no_proxy()
+            .http2_prior_knowledge()
+            .http2_pool_size(2)
+            .http2_pool_crossover(1)
+            .build()
+            .unwrap();
+
+        let first = request(&client, &url);
+        let (busy_connection, release_first) = next_request(&mut events).await;
+        let mut other_requests = Vec::new();
+        // Four held requests at three streams per connection require both
+        // connections to have received the peer's SETTINGS.
+        for _ in 0..3 {
+            let pending = request(&client, &url);
+            let (_, release) = next_request(&mut events).await;
+            other_requests.push((pending, release));
+        }
+        for (pending, release) in other_requests {
+            release.send(()).unwrap();
+            assert_eq!(pending.await.unwrap().unwrap(), "ok");
+        }
+
+        let probe = request(&client, &url);
+        let (selected_connection, release_probe) = next_request(&mut events).await;
+        assert_ne!(selected_connection, busy_connection);
+        release_probe.send(()).unwrap();
+        release_first.send(()).unwrap();
+        assert_eq!(probe.await.unwrap().unwrap(), "ok");
+        assert_eq!(first.await.unwrap().unwrap(), "ok");
+    })
+    .await
+    .unwrap();
+}
+
 #[test]
 fn multiple_http2_connections_require_http2_only() {
     let error = Client::builder().http2_pool_size(2).build().unwrap_err();

@@ -502,6 +502,20 @@ impl ClientBuilder {
         self.with_inner(|inner| inner.http2_pool_size(size))
     }
 
+    /// Set the HTTP/2 connection selection crossover per origin.
+    ///
+    /// At or below this threshold, the pool prefers the busiest connection
+    /// with a free stream slot. Above it, the pool prefers the least busy one.
+    /// The default is 32. Set it to 0 to always prefer the least busy connection.
+    ///
+    /// This setting applies when [`http2_pool_size`](Self::http2_pool_size) is
+    /// greater than one.
+    #[cfg(feature = "http2")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "http2")))]
+    pub fn http2_pool_crossover(self, usable_connections: usize) -> ClientBuilder {
+        self.with_inner(|inner| inner.http2_pool_crossover(usable_connections))
+    }
+
     /// Sets the `SETTINGS_INITIAL_WINDOW_SIZE` option for HTTP2 stream-level flow control.
     ///
     /// Default may change internally to optimize for common uses.

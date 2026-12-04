@@ -241,6 +241,8 @@ struct Config {
     #[cfg(feature = "http2")]
     http2_pool_size: usize,
     #[cfg(feature = "http2")]
+    http2_pool_crossover: usize,
+    #[cfg(feature = "http2")]
     http2_keep_alive_interval: Option<Duration>,
     #[cfg(feature = "http2")]
     http2_keep_alive_timeout: Option<Duration>,
@@ -374,6 +376,8 @@ impl ClientBuilder {
                 http2_max_concurrent_streams: None,
                 #[cfg(feature = "http2")]
                 http2_pool_size: 1,
+                #[cfg(feature = "http2")]
+                http2_pool_crossover: super::http2_pool::DEFAULT_CROSSOVER,
                 #[cfg(feature = "http2")]
                 http2_keep_alive_interval: None,
                 #[cfg(feature = "http2")]
@@ -1068,6 +1072,7 @@ impl ClientBuilder {
                 connector.clone(),
                 settings,
                 config.http2_pool_size,
+                config.http2_pool_crossover,
                 config.pool_idle_timeout,
             )
         });
@@ -1643,9 +1648,8 @@ impl ClientBuilder {
     /// Use up to this many HTTP/2 connections per origin.
     ///
     /// The first request starts opening the connections. Requests can use an
-    /// open connection while the others are connecting. With up to 32 usable
-    /// connections, requests prefer the busiest one with a free stream slot.
-    /// With 33 or more, they prefer the least busy one with a free slot.
+    /// open connection while the others are connecting. See
+    /// [`http2_pool_crossover`](Self::http2_pool_crossover) for connection selection.
     ///
     /// The default is one. Values above one require
     /// [`http2_prior_knowledge`](Self::http2_prior_knowledge) and
@@ -1655,6 +1659,23 @@ impl ClientBuilder {
     #[cfg_attr(docsrs, doc(cfg(feature = "http2")))]
     pub fn http2_pool_size(mut self, size: usize) -> ClientBuilder {
         self.config.http2_pool_size = size;
+        self
+    }
+
+    /// Set the largest number of usable HTTP/2 connections per origin for
+    /// which the pool prefers the busiest connection with a free stream slot.
+    ///
+    /// Above this threshold, the pool prefers the least busy connection with
+    /// a free stream slot. The default is 32. Set this to 0 to always prefer
+    /// the least busy connection, or to the [pool size](Self::http2_pool_size)
+    /// or higher to always prefer the busiest connection.
+    ///
+    /// This setting applies when [`http2_pool_size`](Self::http2_pool_size) is
+    /// greater than one.
+    #[cfg(feature = "http2")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "http2")))]
+    pub fn http2_pool_crossover(mut self, usable_connections: usize) -> ClientBuilder {
+        self.config.http2_pool_crossover = usable_connections;
         self
     }
 
@@ -2962,6 +2983,7 @@ impl Config {
         #[cfg(feature = "http2")]
         if self.http2_pool_size > 1 {
             f.field("http2_pool_size", &self.http2_pool_size);
+            f.field("http2_pool_crossover", &self.http2_pool_crossover);
         }
 
         if let Some(ref d) = self.connect_timeout {
