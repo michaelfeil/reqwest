@@ -25,7 +25,7 @@ enum Event {
     },
 }
 
-async fn pool_server() -> (String, mpsc::UnboundedReceiver<Event>) {
+async fn pool_server(max_streams: u32) -> (String, mpsc::UnboundedReceiver<Event>) {
     let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
     let url = format!("http://{}/", listener.local_addr().unwrap());
     let (events, observed) = mpsc::unbounded_channel();
@@ -54,6 +54,7 @@ async fn pool_server() -> (String, mpsc::UnboundedReceiver<Event>) {
                     }
                 });
                 let conn = http2::Builder::new(TokioExecutor::new())
+                    .max_concurrent_streams(max_streams)
                     .serve_connection(TokioIo::new(socket), service);
                 tokio::pin!(conn);
                 tokio::select! {
@@ -78,7 +79,7 @@ fn request(client: &Client, url: &str) -> tokio::task::JoinHandle<reqwest::Resul
 #[tokio::test]
 async fn pooled_http2_uses_multiple_connections_and_drains() {
     tokio::time::timeout(Duration::from_secs(5), async {
-        let (url, mut events) = pool_server().await;
+        let (url, mut events) = pool_server(1).await;
         let client = Client::builder()
             .no_proxy()
             .http2_prior_knowledge()
@@ -157,6 +158,61 @@ async fn pooled_http2_uses_multiple_connections_and_drains() {
         assert!(replacement.is_some());
         release_first.send(()).unwrap();
         assert_eq!(first.await.unwrap().unwrap(), "ok");
+    })
+    .await
+    .unwrap();
+}
+
+async fn next_request(events: &mut mpsc::UnboundedReceiver<Event>) -> (usize, oneshot::Sender<()>) {
+    loop {
+        if let Event::Request {
+            connection,
+            release,
+        } = events.recv().await.unwrap()
+        {
+            return (connection, release);
+        }
+    }
+}
+
+#[tokio::test]
+async fn small_pool_fills_the_busiest_connection_and_reuses_released_capacity() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (url, mut events) = pool_server(2).await;
+        let client = Client::builder()
+            .no_proxy()
+            .http2_prior_knowledge()
+            .http2_pool_size(2)
+            .build()
+            .unwrap();
+
+        let first = request(&client, &url);
+        let (a, release_first) = next_request(&mut events).await;
+        let second = request(&client, &url);
+        let (second_connection, release_second) = next_request(&mut events).await;
+        assert_eq!(second_connection, a);
+
+        let third = request(&client, &url);
+        let (b, release_third) = next_request(&mut events).await;
+        assert_ne!(b, a);
+        let fourth = request(&client, &url);
+        let (fourth_connection, release_fourth) = next_request(&mut events).await;
+        assert_eq!(fourth_connection, b);
+
+        let fifth = request(&client, &url);
+        tokio::task::yield_now().await;
+        release_first.send(()).unwrap();
+        assert_eq!(first.await.unwrap().unwrap(), "ok");
+        let (fifth_connection, release_fifth) = next_request(&mut events).await;
+        assert_eq!(fifth_connection, a);
+
+        release_second.send(()).unwrap();
+        release_third.send(()).unwrap();
+        release_fourth.send(()).unwrap();
+        release_fifth.send(()).unwrap();
+        for request in [second, third, fourth, fifth] {
+            assert_eq!(request.await.unwrap().unwrap(), "ok");
+        }
     })
     .await
     .unwrap();

@@ -8,6 +8,8 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 /// An upgraded HTTP connection.
 pub struct Upgraded {
     inner: TokioIo<hyper::upgrade::Upgraded>,
+    #[cfg(feature = "http2")]
+    _h2_flight: Option<std::sync::Arc<super::http2_pool::Flight>>,
 }
 
 impl AsyncRead for Upgraded {
@@ -60,6 +62,8 @@ impl From<hyper::upgrade::Upgraded> for Upgraded {
     fn from(inner: hyper::upgrade::Upgraded) -> Self {
         Upgraded {
             inner: TokioIo::new(inner),
+            #[cfg(feature = "http2")]
+            _h2_flight: None,
         }
     }
 }
@@ -67,9 +71,19 @@ impl From<hyper::upgrade::Upgraded> for Upgraded {
 impl super::response::Response {
     /// Consumes the response and returns a future for a possible HTTP upgrade.
     pub async fn upgrade(self) -> crate::Result<Upgraded> {
-        hyper::upgrade::on(self.res)
-            .await
-            .map(Upgraded::from)
-            .map_err(crate::error::upgrade)
+        let mut response = self.res;
+        #[cfg(feature = "http2")]
+        let h2_flight = response
+            .extensions_mut()
+            .remove::<std::sync::Arc<super::http2_pool::Flight>>();
+        let upgrade = hyper::upgrade::on(&mut response);
+        drop(response);
+        let upgraded = upgrade.await.map(Upgraded::from).map_err(crate::error::upgrade)?;
+        #[cfg(feature = "http2")]
+        let upgraded = Upgraded {
+            _h2_flight: h2_flight,
+            ..upgraded
+        };
+        Ok(upgraded)
     }
 }

@@ -21,7 +21,8 @@ use super::Body;
 use crate::connect::Connector;
 use crate::error::ConnectError;
 
-type H2Sender = SendRequest<Body>;
+type H2Sender = SendRequest<UploadBody>;
+const PACK_CONNECTIONS_THROUGH: usize = 32;
 
 #[derive(Clone)]
 pub(super) struct Pool {
@@ -46,6 +47,8 @@ impl Settings {
         let mut builder = Builder::new(executor);
         builder
             .timer(TokioTimer::new())
+            // Wait for the peer's initial SETTINGS before reserving streams.
+            .initial_max_send_streams(0)
             .initial_stream_window_size(self.stream_window)
             .initial_connection_window_size(self.connection_window)
             .adaptive_window(self.adaptive_window)
@@ -65,7 +68,7 @@ impl Settings {
 }
 
 // Hyper drives HTTP/2 frames in a separate task. Wake the dispatcher after
-// that task runs so it can observe GOAWAY even when no request is being sent.
+// that task runs so it can observe SETTINGS and GOAWAY even without a send.
 #[derive(Clone)]
 struct ConnectionExecutor(Arc<Notify>);
 
@@ -97,7 +100,7 @@ struct PoolInner {
 #[derive(Default)]
 struct Origin {
     state: Mutex<State>,
-    changed: Notify,
+    changed: Arc<Notify>,
 }
 
 #[derive(Default)]
@@ -113,13 +116,16 @@ struct Entry {
     load: Arc<Mutex<Load>>,
 }
 
+#[derive(Clone, Copy)]
 struct Load {
     active: usize,
+    max_streams: usize,
     idle_since: Instant,
 }
 
-struct Flight {
+pub(super) struct Flight {
     load: Arc<Mutex<Load>>,
+    changed: Arc<Notify>,
 }
 
 impl Drop for Flight {
@@ -129,7 +135,47 @@ impl Drop for Flight {
         if load.active == 0 {
             load.idle_since = Instant::now();
         }
+        let has_capacity = load.active < load.max_streams;
+        drop(load);
+        if has_capacity {
+            self.changed.notify_waiters();
+        }
     }
+}
+
+fn select_connection(loads: impl Iterator<Item = Load>) -> Option<usize> {
+    let mut usable = 0;
+    let mut busiest: Option<(usize, usize, Instant)> = None;
+    let mut least_busy: Option<(usize, usize, Instant)> = None;
+
+    for (index, load) in loads.enumerate() {
+        if load.max_streams == 0 {
+            continue;
+        }
+        usable += 1;
+        if load.active >= load.max_streams {
+            continue;
+        }
+
+        let candidate = (index, load.active, load.idle_since);
+        if busiest.is_none_or(|(_, active, idle_since)| {
+            (load.active, load.idle_since) > (active, idle_since)
+        }) {
+            busiest = Some(candidate);
+        }
+        if least_busy.is_none_or(|(_, active, idle_since)| {
+            (load.active, load.idle_since) < (active, idle_since)
+        }) {
+            least_busy = Some(candidate);
+        }
+    }
+
+    let selected = if usable <= PACK_CONNECTIONS_THROUGH {
+        busiest
+    } else {
+        least_busy
+    };
+    selected.map(|(index, _, _)| index)
 }
 
 impl Pool {
@@ -178,13 +224,24 @@ impl Pool {
                     return Err(error);
                 }
             };
-            match sender.try_send_request(request).await {
+            let outgoing = request.map(|body| UploadBody {
+                body,
+                _flight: flight.clone(),
+            });
+            match sender.try_send_request(outgoing).await {
                 Ok(mut response) => {
                     info.get_extras(response.extensions_mut());
+                    if response.extensions().get::<hyper::upgrade::OnUpgrade>().is_some() {
+                        response.extensions_mut().insert(flight);
+                        return Ok(response.map(PoolBody::untracked));
+                    }
                     return Ok(response.map(|body| PoolBody::tracked(body, flight)));
                 }
                 Err(mut error) if attempt == 0 && error.message().is_some() => {
-                    request = error.take_message().expect("checked for an unsent request");
+                    request = error
+                        .take_message()
+                        .expect("checked for an unsent request")
+                        .map(|upload| upload.body);
                 }
                 Err(error) => return Err(crate::error::request(error.into_error())),
             }
@@ -196,7 +253,7 @@ impl Pool {
         &self,
         uri: &Uri,
         origin: &Arc<Origin>,
-    ) -> crate::Result<(H2Sender, Arc<Connected>, Flight)> {
+    ) -> crate::Result<(H2Sender, Arc<Connected>, Arc<Flight>)> {
         let previous_error = origin.state.lock().unwrap().last_error.clone();
         loop {
             let changed = origin.changed.notified();
@@ -225,17 +282,22 @@ impl Pool {
                     }
                 }
 
-                if let Some(entry) = state.connections.iter().min_by_key(|entry| {
-                    let load = entry.load.lock().unwrap();
-                    (load.active, load.idle_since)
-                }) {
-                    entry.load.lock().unwrap().active += 1;
+                let loads = state.connections.iter().map(|entry| *entry.load.lock().unwrap());
+                if let Some(index) = select_connection(loads) {
+                    let entry = &state.connections[index];
+                    let mut load = entry.load.lock().unwrap();
+                    // A SETTINGS update can reduce capacity during selection.
+                    if load.active >= load.max_streams || entry.sender.is_closed() {
+                        continue;
+                    }
+                    load.active += 1;
                     return Ok((
                         entry.sender.clone(),
                         entry.info.clone(),
-                        Flight {
+                        Arc::new(Flight {
                             load: entry.load.clone(),
-                        },
+                            changed: origin.changed.clone(),
+                        }),
                     ));
                 }
             }
@@ -264,8 +326,10 @@ impl PoolInner {
         match result {
             Ok((sender, info, connection)) => {
                 state.last_error = None;
+                let mut max_streams = connection.current_max_send_streams();
                 let load = Arc::new(Mutex::new(Load {
                     active: 0,
+                    max_streams,
                     idle_since: Instant::now(),
                 }));
                 state.connections.push(Entry {
@@ -273,6 +337,7 @@ impl PoolInner {
                     info,
                     load: load.clone(),
                 });
+                let changed = origin.changed.clone();
                 let origin = Arc::downgrade(&origin);
                 let pool = Arc::downgrade(&self);
                 let idle_timeout = self.idle_timeout;
@@ -313,7 +378,14 @@ impl PoolInner {
                                 break;
                             },
                             () = &mut idle => break,
-                            () = activity.notified() => {},
+                            () = activity.notified() => {
+                                let reported_limit = connection.current_max_send_streams();
+                                if max_streams != reported_limit {
+                                    max_streams = reported_limit;
+                                    load.lock().unwrap().max_streams = reported_limit;
+                                    changed.notify_waiters();
+                                }
+                            },
                         }
                     }
                     if let Some(origin) = origin.upgrade() {
@@ -350,9 +422,36 @@ impl PoolInner {
     }
 }
 
+// The HTTP/2 dispatcher owns this body until the upload finishes or is
+// cancelled. Keep the reservation even if response headers arrive first.
+struct UploadBody {
+    body: Body,
+    _flight: Arc<Flight>,
+}
+
+impl HttpBody for UploadBody {
+    type Data = Bytes;
+    type Error = <Body as HttpBody>::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        Pin::new(&mut self.body).poll_frame(cx)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.body.is_end_stream()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.body.size_hint()
+    }
+}
+
 pub(super) struct PoolBody {
     body: Incoming,
-    flight: Option<Flight>,
+    flight: Option<Arc<Flight>>,
 }
 
 impl PoolBody {
@@ -360,7 +459,7 @@ impl PoolBody {
         Self { body, flight: None }
     }
 
-    fn tracked(body: Incoming, flight: Flight) -> Self {
+    fn tracked(body: Incoming, flight: Arc<Flight>) -> Self {
         let flight = (!body.is_end_stream()).then_some(flight);
         Self { body, flight }
     }
@@ -387,5 +486,33 @@ impl HttpBody for PoolBody {
 
     fn size_hint(&self) -> SizeHint {
         self.body.size_hint()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{select_connection, Instant, Load};
+
+    #[test]
+    fn selection_switches_at_33_usable_connections() {
+        let load = |active, max_streams| Load {
+            active,
+            max_streams,
+            idle_since: Instant::now(),
+        };
+        let mut connections = vec![load(4, 4); 32];
+        connections[4] = load(1, 4);
+        connections[7] = load(3, 4);
+
+        // Full connections count toward the crossover but cannot be selected.
+        assert_eq!(select_connection(connections.iter().copied()), Some(7));
+
+        // A connection that has not received SETTINGS or has zero capacity does
+        // not count as usable.
+        connections.push(load(0, 0));
+        assert_eq!(select_connection(connections.iter().copied()), Some(7));
+
+        connections[32] = load(2, 4);
+        assert_eq!(select_connection(connections.iter().copied()), Some(4));
     }
 }

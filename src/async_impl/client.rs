@@ -1642,9 +1642,10 @@ impl ClientBuilder {
 
     /// Use up to this many HTTP/2 connections per origin.
     ///
-    /// The first request starts opening the connections. Requests can use any
-    /// available connection while the others are connecting, and new requests
-    /// prefer the connection with the fewest outstanding responses.
+    /// The first request starts opening the connections. Requests can use an
+    /// open connection while the others are connecting. With up to 32 usable
+    /// connections, requests prefer the busiest one with a free stream slot.
+    /// With 33 or more, they prefer the least busy one with a free slot.
     ///
     /// The default is one. Values above one require
     /// [`http2_prior_knowledge`](Self::http2_prior_knowledge) and
