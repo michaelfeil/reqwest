@@ -493,6 +493,15 @@ impl ClientBuilder {
         self.with_inner(|inner| inner.http2_prior_knowledge())
     }
 
+    /// Use up to this many HTTP/2 connections per origin.
+    ///
+    /// Values above one require [`http2_prior_knowledge`](Self::http2_prior_knowledge).
+    #[cfg(feature = "http2")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "http2")))]
+    pub fn http2_pool_size(self, size: usize) -> ClientBuilder {
+        self.with_inner(|inner| inner.http2_pool_size(size))
+    }
+
     /// Sets the `SETTINGS_INITIAL_WINDOW_SIZE` option for HTTP2 stream-level flow control.
     ///
     /// Default may change internally to optimize for common uses.

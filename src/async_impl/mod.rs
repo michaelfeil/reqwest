@@ -6,6 +6,8 @@ pub use self::upgrade::Upgraded;
 
 pub mod body;
 pub mod client;
+#[cfg(feature = "http2")]
+mod http2_pool;
 pub mod h3_client;
 #[cfg(feature = "multipart")]
 pub mod multipart;

@@ -23,6 +23,47 @@ pub struct Error {
 
 pub(crate) type BoxError = Box<dyn StdError + Send + Sync>;
 
+#[cfg(all(
+    feature = "http2",
+    not(all(target_arch = "wasm32", any(target_os = "unknown", target_os = "none")))
+))]
+#[derive(Clone, Debug)]
+pub(crate) struct ConnectError(std::sync::Arc<dyn StdError + Send + Sync>);
+
+#[cfg(all(
+    feature = "http2",
+    not(all(target_arch = "wasm32", any(target_os = "unknown", target_os = "none")))
+))]
+impl ConnectError {
+    pub(crate) fn new(source: BoxError) -> Self {
+        Self(std::sync::Arc::from(source))
+    }
+
+    pub(crate) fn same_as(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+#[cfg(all(
+    feature = "http2",
+    not(all(target_arch = "wasm32", any(target_os = "unknown", target_os = "none")))
+))]
+impl fmt::Display for ConnectError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+#[cfg(all(
+    feature = "http2",
+    not(all(target_arch = "wasm32", any(target_os = "unknown", target_os = "none")))
+))]
+impl StdError for ConnectError {
+    fn source(&self) -> Option<&(dyn StdError + 'static)> {
+        Some(self.0.as_ref())
+    }
+}
+
 struct Inner {
     kind: Kind,
     source: Option<BoxError>,
@@ -165,6 +206,10 @@ impl Error {
                 }
             }
 
+            #[cfg(feature = "http2")]
+            if err.is::<ConnectError>() {
+                return true;
+            }
             source = err.source();
         }
 

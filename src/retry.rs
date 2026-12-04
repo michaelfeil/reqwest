@@ -271,49 +271,29 @@ impl<B> tower::retry::Policy<Req, http::Response<B>, crate::Error> for Policy {
 }
 
 fn is_retryable_error(err: &crate::Error) -> bool {
-    use std::error::Error as _;
+    #[cfg(any(feature = "http2", feature = "http3"))]
+    {
+        use std::error::Error as _;
 
-    // pop the reqwest::Error
-    let err = if let Some(err) = err.source() {
-        err
-    } else {
-        return false;
-    };
-    // pop the legacy::Error
-    let err = if let Some(err) = err.source() {
-        err
-    } else {
-        return false;
-    };
-
-    #[cfg(not(any(feature = "http3", feature = "http2")))]
-    let _err = err;
-
-    #[cfg(feature = "http3")]
-    if let Some(cause) = err.source() {
-        if let Some(err) = cause.downcast_ref::<h3::error::ConnectionError>() {
-            log::trace!("determining if HTTP/3 error {err} can be retried");
-            // TODO: Does h3 provide an API for checking the error?
-            return err.to_string().as_str() == "timeout";
-        }
-    }
-
-    #[cfg(feature = "http2")]
-    if let Some(cause) = err.source() {
-        if let Some(err) = cause.downcast_ref::<h2::Error>() {
-            // They sent us a graceful shutdown, try with a new connection!
-            if err.is_go_away() && err.is_remote() && err.reason() == Some(h2::Reason::NO_ERROR) {
-                return true;
+        for source in std::iter::successors(err.source(), |&source| source.source()) {
+            #[cfg(feature = "http2")]
+            if let Some(cause) = source.downcast_ref::<h2::Error>() {
+                // The peer indicated that this stream can be replayed.
+                return cause.is_remote()
+                    && ((cause.is_go_away() && cause.reason() == Some(h2::Reason::NO_ERROR))
+                        || (cause.is_reset() && cause.reason() == Some(h2::Reason::REFUSED_STREAM)));
             }
 
-            // REFUSED_STREAM was sent from the server, which is safe to retry.
-            // https://www.rfc-editor.org/rfc/rfc9113.html#section-8.7-3.2
-            if err.is_reset() && err.is_remote() && err.reason() == Some(h2::Reason::REFUSED_STREAM)
-            {
-                return true;
+            #[cfg(feature = "http3")]
+            if let Some(cause) = source.downcast_ref::<h3::error::ConnectionError>() {
+                log::trace!("determining if HTTP/3 error {cause} can be retried");
+                return cause.to_string().as_str() == "timeout";
             }
         }
     }
+    #[cfg(not(any(feature = "http2", feature = "http3")))]
+    let _ = err;
+
     false
 }
 

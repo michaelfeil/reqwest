@@ -139,11 +139,16 @@ impl Default for Accepts {
 #[derive(Clone)]
 struct HyperService {
     hyper: HyperClient,
+    #[cfg(feature = "http2")]
+    h2_pool: Option<super::http2_pool::Pool>,
 }
 
 impl Service<hyper::Request<crate::async_impl::body::Body>> for HyperService {
     type Error = crate::Error;
+    #[cfg(not(feature = "http2"))]
     type Response = http::Response<hyper::body::Incoming>;
+    #[cfg(feature = "http2")]
+    type Response = http::Response<super::http2_pool::PoolBody>;
     type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send + Sync>>;
 
     fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
@@ -151,9 +156,19 @@ impl Service<hyper::Request<crate::async_impl::body::Body>> for HyperService {
     }
 
     fn call(&mut self, req: hyper::Request<crate::async_impl::body::Body>) -> Self::Future {
+        #[cfg(feature = "http2")]
+        if let Some(pool) = &self.h2_pool {
+            return Box::pin(sync_wrapper::SyncFuture::new(pool.clone().send(req)));
+        }
+
         let clone = self.hyper.clone();
         let mut inner = std::mem::replace(&mut self.hyper, clone);
-        Box::pin(async move { inner.call(req).await.map_err(crate::error::request) })
+        Box::pin(async move {
+            let response = inner.call(req).await.map_err(crate::error::request)?;
+            #[cfg(feature = "http2")]
+            let response = response.map(super::http2_pool::PoolBody::untracked);
+            Ok(response)
+        })
     }
 }
 
@@ -223,6 +238,8 @@ struct Config {
     http2_header_table_size: Option<u32>,
     #[cfg(feature = "http2")]
     http2_max_concurrent_streams: Option<u32>,
+    #[cfg(feature = "http2")]
+    http2_pool_size: usize,
     #[cfg(feature = "http2")]
     http2_keep_alive_interval: Option<Duration>,
     #[cfg(feature = "http2")]
@@ -356,6 +373,8 @@ impl ClientBuilder {
                 #[cfg(feature = "http2")]
                 http2_max_concurrent_streams: None,
                 #[cfg(feature = "http2")]
+                http2_pool_size: 1,
+                #[cfg(feature = "http2")]
                 http2_keep_alive_interval: None,
                 #[cfg(feature = "http2")]
                 http2_keep_alive_timeout: None,
@@ -420,6 +439,20 @@ impl ClientBuilder {
         if let Some(err) = config.error {
             return Err(err);
         }
+
+        #[cfg(feature = "http2")]
+        if config.http2_pool_size == 0
+            || (config.http2_pool_size > 1
+                && (!matches!(config.http_version_pref, HttpVersionPref::Http2)
+                    || config.pool_max_idle_per_host < config.http2_pool_size))
+        {
+            return Err(crate::error::builder(
+                "HTTP/2 pool size must be positive; a size above one requires \
+                 http2_prior_knowledge and pool_max_idle_per_host at least as large",
+            ));
+        }
+        #[cfg(feature = "http2")]
+        let h2_pool_settings = (config.http2_pool_size > 1).then(|| config.http2_pool_settings());
 
         let mut proxies = config.proxies;
         if config.auto_sys_proxy {
@@ -1028,9 +1061,20 @@ impl ClientBuilder {
             Some(format!("{:?}", &config.redirect_policy))
         };
 
-        let hyper_client = builder.build(connector_builder.build(config.connector_layers));
+        let connector = connector_builder.build(config.connector_layers);
+        #[cfg(feature = "http2")]
+        let h2_pool = h2_pool_settings.map(|settings| {
+            super::http2_pool::Pool::new(
+                connector.clone(),
+                settings,
+                config.http2_pool_size,
+                config.pool_idle_timeout,
+            )
+        });
         let hyper_service = HyperService {
-            hyper: hyper_client,
+            hyper: builder.build(connector),
+            #[cfg(feature = "http2")]
+            h2_pool,
         };
 
         let redirect_policy = {
@@ -1593,6 +1637,23 @@ impl ClientBuilder {
     #[cfg_attr(docsrs, doc(cfg(feature = "http2")))]
     pub fn http2_prior_knowledge(mut self) -> ClientBuilder {
         self.config.http_version_pref = HttpVersionPref::Http2;
+        self
+    }
+
+    /// Use up to this many HTTP/2 connections per origin.
+    ///
+    /// The first request starts opening the connections. Requests can use any
+    /// available connection while the others are connecting, and new requests
+    /// prefer the connection with the fewest outstanding responses.
+    ///
+    /// The default is one. Values above one require
+    /// [`http2_prior_knowledge`](Self::http2_prior_knowledge) and
+    /// [`pool_max_idle_per_host`](Self::pool_max_idle_per_host) of at least this size.
+    /// Connections draining after GOAWAY can briefly coexist with their replacements.
+    #[cfg(feature = "http2")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "http2")))]
+    pub fn http2_pool_size(mut self, size: usize) -> ClientBuilder {
+        self.config.http2_pool_size = size;
         self
     }
 
@@ -2829,6 +2890,22 @@ impl fmt::Debug for ClientBuilder {
 }
 
 impl Config {
+    #[cfg(feature = "http2")]
+    fn http2_pool_settings(&self) -> super::http2_pool::Settings {
+        super::http2_pool::Settings {
+            stream_window: self.http2_initial_stream_window_size,
+            connection_window: self.http2_initial_connection_window_size,
+            adaptive_window: self.http2_adaptive_window,
+            max_frame_size: self.http2_max_frame_size,
+            max_header_list_size: self.http2_max_header_list_size,
+            header_table_size: self.http2_header_table_size,
+            max_concurrent_streams: self.http2_max_concurrent_streams,
+            keep_alive_interval: self.http2_keep_alive_interval,
+            keep_alive_timeout: self.http2_keep_alive_timeout,
+            keep_alive_while_idle: self.http2_keep_alive_while_idle,
+        }
+    }
+
     fn fmt_fields(&self, f: &mut fmt::DebugStruct<'_, '_>) {
         // Instead of deriving Debug, only print fields when their output
         // would provide relevant or interesting data.
@@ -2879,6 +2956,11 @@ impl Config {
         #[cfg(feature = "http2")]
         if matches!(self.http_version_pref, HttpVersionPref::Http2) {
             f.field("http2_prior_knowledge", &true);
+        }
+
+        #[cfg(feature = "http2")]
+        if self.http2_pool_size > 1 {
+            f.field("http2_pool_size", &self.http2_pool_size);
         }
 
         if let Some(ref d) = self.connect_timeout {
